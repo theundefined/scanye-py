@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import click
 
 from .client import ScanyeClient, iter_document_fields
-from .exceptions import ScanyeError
+from .exceptions import ScanyeError, ScanyeRequestError
 from .models import Invoice
 
 CONFIG_DIR = Path.home() / ".config" / "scanye"
@@ -741,6 +741,69 @@ def handle_invoices_download(
         persist_token(config, client)
 
 
+def handle_invoices_download_ksef(
+    invoice_ids: List[str],
+    invoice_type: str,
+    month: Optional[List[str]],
+    raw_filter: Optional[str],
+    limit: int,
+    output: Optional[str],
+    debug: bool,
+) -> None:
+    config = load_config()
+    require_credentials(config)
+
+    if invoice_ids and (month or raw_filter):
+        print("Cannot combine specific invoice IDs with --month/--filter.", file=sys.stderr)
+        sys.exit(1)
+
+    is_sales = invoice_type == "sales"
+    client = build_client(config, debug)
+
+    try:
+        if not invoice_ids:
+            filters = build_month_filters(month, raw_filter)
+            invoices = client.fetch_invoices(
+                is_sales=is_sales,
+                limit=limit,
+                filters=",".join(filters),
+            )
+            invoice_ids = [inv.id for inv in invoices]
+
+        if not invoice_ids:
+            print("No invoices found to download.", file=sys.stderr)
+            return
+
+        if output is None:
+            if len(invoice_ids) != 1:
+                print("Writing to stdout needs exactly one invoice; use -o DIR for several.", file=sys.stderr)
+                sys.exit(1)
+            sys.stdout.buffer.write(client.get_ksef_xml(invoice_ids[0]))
+            sys.stdout.buffer.flush()
+            return
+
+        output_dir = Path(output)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        saved = 0
+        for invoice_id in invoice_ids:
+            try:
+                xml = client.get_ksef_xml(invoice_id)
+            except ScanyeRequestError as e:
+                # Scanned/uploaded invoices have no KSeF document; don't abort a batch over them.
+                if len(invoice_ids) == 1:
+                    raise
+                print(f"Skipping {invoice_id}: {e}", file=sys.stderr)
+                continue
+            (output_dir / f"{invoice_id}.xml").write_bytes(xml)
+            saved += 1
+        print(f"Saved {saved} file(s) to {output_dir}/")
+    except ScanyeError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+    finally:
+        persist_token(config, client)
+
+
 @click.group(invoke_without_command=True)
 @click.option("--debug", is_flag=True, help="Enable debug logging")
 @click.pass_context
@@ -879,6 +942,35 @@ def invoices_download(
 ) -> None:
     """Download invoices as PDF"""
     handle_invoices_download(
+        invoice_ids=list(invoice_ids),
+        invoice_type=invoice_type,
+        month=list(month) if month else None,
+        raw_filter=raw_filter,
+        limit=limit,
+        output=output,
+        debug=debug,
+    )
+
+
+@invoices.command(name="download-ksef")
+@click.argument("invoice_ids", nargs=-1)
+@click.option("--type", "invoice_type", type=click.Choice(["sales", "purchase"]), default="sales", help="Invoice type")
+@click.option("--month", multiple=True, help="Month(s) to fetch (YYYY-MM), e.g. 2026-07")
+@click.option("--filter", "raw_filter", help="Raw filter string for API")
+@click.option("--limit", type=int, default=100, help="Max invoices to download when using filters")
+@click.option("-o", "--output", default=None, help="Output directory for <id>.xml files (default: stdout, one invoice)")
+@click.pass_obj
+def invoices_download_ksef(
+    debug: bool,
+    invoice_ids: tuple,
+    invoice_type: str,
+    month: tuple,
+    raw_filter: Optional[str],
+    limit: int,
+    output: Optional[str],
+) -> None:
+    """Download invoices' original KSeF XML (FA(3))"""
+    handle_invoices_download_ksef(
         invoice_ids=list(invoice_ids),
         invoice_type=invoice_type,
         month=list(month) if month else None,

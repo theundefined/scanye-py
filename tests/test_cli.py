@@ -755,3 +755,53 @@ def test_handle_invoices_confirm_dry_run_does_not_call_api(tmp_path, monkeypatch
         cli.handle_invoices_confirm(month="2026-08", invoice_type="all", dry_run=True, list_only=False, debug=False)
 
     assert not confirm_route.called
+
+
+def _ksef_cli_config(tmp_path, monkeypatch):
+    config_dir = tmp_path / "scanye"
+    monkeypatch.setattr(cli, "CONFIG_DIR", config_dir)
+    monkeypatch.setattr(cli, "CONFIG_FILE", config_dir / "config.json")
+    cli.save_config({"token": "test-token"})
+
+
+def _ksef_kwargs(invoice_ids, output=None):
+    return {
+        "invoice_ids": invoice_ids,
+        "invoice_type": "purchase",
+        "month": None,
+        "raw_filter": None,
+        "limit": 100,
+        "output": output,
+        "debug": False,
+    }
+
+
+def test_handle_invoices_download_ksef_single_id_writes_stdout(tmp_path, monkeypatch, capfd):
+    _ksef_cli_config(tmp_path, monkeypatch)
+    with respx.mock:
+        respx.get("https://api.scanye.pl/invoices/invoice-1/ksef-xml").mock(
+            return_value=httpx.Response(200, content=b"<Faktura/>", headers={"content-type": "application/xml"})
+        )
+        cli.handle_invoices_download_ksef(**_ksef_kwargs(["invoice-1"]))
+
+    assert capfd.readouterr().out == "<Faktura/>"
+
+
+def test_handle_invoices_download_ksef_multiple_without_output_exits(tmp_path, monkeypatch):
+    _ksef_cli_config(tmp_path, monkeypatch)
+    with pytest.raises(SystemExit):
+        cli.handle_invoices_download_ksef(**_ksef_kwargs(["invoice-1", "invoice-2"]))
+
+
+def test_handle_invoices_download_ksef_batch_skips_invoices_without_xml(tmp_path, monkeypatch):
+    _ksef_cli_config(tmp_path, monkeypatch)
+    out = tmp_path / "out"
+    with respx.mock:
+        respx.get("https://api.scanye.pl/invoices/invoice-1/ksef-xml").mock(
+            return_value=httpx.Response(200, content=b"<Faktura/>")
+        )
+        respx.get("https://api.scanye.pl/invoices/invoice-2/ksef-xml").mock(return_value=httpx.Response(404))
+        cli.handle_invoices_download_ksef(**_ksef_kwargs(["invoice-1", "invoice-2"], output=str(out)))
+
+    assert (out / "invoice-1.xml").read_bytes() == b"<Faktura/>"
+    assert not (out / "invoice-2.xml").exists()

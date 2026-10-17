@@ -440,3 +440,20 @@ def test_confirm_invoice_not_found():
     client = ScanyeClient(token="test-token")
     with pytest.raises(ScanyeRequestError):
         client.confirm_invoice("missing-invoice")
+
+
+@respx.mock
+def test_get_ksef_xml_returns_raw_bytes():
+    respx.get("https://api.scanye.pl/invoices/inv-1/ksef-xml").mock(
+        return_value=httpx.Response(200, content=b"<Faktura/>", headers={"content-type": "application/xml"})
+    )
+    client = ScanyeClient(token="t")
+    assert client.get_ksef_xml("inv-1") == b"<Faktura/>"
+
+
+@respx.mock
+def test_get_ksef_xml_raises_on_error():
+    respx.get("https://api.scanye.pl/invoices/inv-1/ksef-xml").mock(return_value=httpx.Response(404))
+    client = ScanyeClient(token="t")
+    with pytest.raises(ScanyeRequestError):
+        client.get_ksef_xml("inv-1")

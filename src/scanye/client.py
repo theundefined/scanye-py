@@ -336,6 +336,22 @@ class ScanyeClient:
         except Exception as e:
             raise ScanyeRequestError(f"Failed to download page {page} of invoice {invoice_id}: {e}") from e
 
+    def get_ksef_xml(self, invoice_id: str) -> bytes:
+        """
+        Downloads an invoice's original KSeF document (FA(3) XML), as issued by the seller --
+        unlike /invoices/{id}, it carries the line items and the free-form "DodatkowyOpis"
+        key/value pairs (e.g. a vehicle registration number on a fuel invoice).
+
+        :param invoice_id: ID of the invoice.
+        :return: Raw XML bytes.
+        """
+        try:
+            response = self._authenticated_request("GET", f"/invoices/{invoice_id}/ksef-xml")
+            response.raise_for_status()
+            return response.content
+        except Exception as e:
+            raise ScanyeRequestError(f"Failed to download KSeF XML of invoice {invoice_id}: {e}") from e
+
     def confirm_invoice(self, invoice_id: str, field_overrides: Optional[Dict[Tuple[Any, ...], str]] = None) -> bool:
         """
         Confirms a scanned/uploaded invoice that is still pending review in the inbox, moving
