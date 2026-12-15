@@ -45,6 +45,7 @@ def test_invoices_list_option_wiring_reaches_handler(monkeypatch):
         "raw_filter": None,
         "verbose": True,
         "debug": False,
+        "pending": False,
     }
 
 
@@ -805,3 +806,136 @@ def test_handle_invoices_download_ksef_batch_skips_invoices_without_xml(tmp_path
 
     assert (out / "invoice-1.xml").read_bytes() == b"<Faktura/>"
     assert not (out / "invoice-2.xml").exists()
+
+
+def _inbox_response():
+    def artifact(aid, auth=None, deleted=None, kind="Invoice"):
+        return {"id": aid, "artifactType": kind, "dateAuthenticated": auth, "dateDeleted": deleted}
+
+    return {
+        "items": [
+            {
+                "name": "Invoice-ABC-0006.pdf",
+                "dateCreated": "2026-11-11T21:48:29.468",
+                "accountingMonths": ["2026-10"],
+                "artifacts": [artifact("pending-1")],
+            },
+            {
+                "name": "Receipt-1.pdf",
+                "dateCreated": "2026-11-12T08:00:00",
+                "accountingMonths": ["2026-10"],
+                "artifacts": [artifact("pending-2")],
+            },
+            {"name": "done.pdf", "artifacts": [artifact("confirmed", auth="2026-11-01T00:00:00")]},
+            {"name": "trash.pdf", "artifacts": [artifact("trashed", deleted="2026-11-02T00:00:00")]},
+            {"name": "statement.pdf", "artifacts": [artifact("stmt", kind="Document")]},
+        ]
+    }
+
+
+def _setup_cli_config(tmp_path, monkeypatch):
+    config_dir = tmp_path / "scanye"
+    monkeypatch.setattr(cli, "CONFIG_DIR", config_dir)
+    monkeypatch.setattr(cli, "CONFIG_FILE", config_dir / "config.json")
+    cli.save_config({"token": "test-token"})
+
+
+def test_handle_invoices_list_pending_searches_whole_inbox(tmp_path, monkeypatch, capsys):
+    _setup_cli_config(tmp_path, monkeypatch)
+
+    with respx.mock:
+        binders_route = respx.post("https://api.scanye.pl/binders/entrepreneur/fetch").mock(
+            return_value=httpx.Response(200, json=_inbox_response())
+        )
+        respx.get("https://api.scanye.pl/invoices/pending-1").mock(
+            return_value=httpx.Response(200, json=_invoice_payload("pending-1"))
+        )
+        respx.get("https://api.scanye.pl/invoices/pending-2").mock(
+            return_value=httpx.Response(200, json=_invoice_payload("pending-2"))
+        )
+
+        cli.handle_invoices_list(
+            invoice_type=None,
+            limit=None,
+            unsent=False,
+            month=None,
+            raw_filter=None,
+            verbose=False,
+            debug=False,
+            pending=True,
+        )
+
+    assert json.loads(binders_route.calls.last.request.content)["filters"] == []
+    out = capsys.readouterr().out
+    assert "pending-1" in out and "Invoice-ABC-0006.pdf" in out
+    assert "pending-2" in out and "Receipt-1.pdf" in out
+    assert "2026-11-11" in out and "2026-10" in out
+    assert "confirmed" not in out and "trashed" not in out
+    assert "1 non-invoice document(s)" in out
+
+
+def test_handle_invoices_list_pending_rejects_unsent(tmp_path, monkeypatch):
+    _setup_cli_config(tmp_path, monkeypatch)
+    with pytest.raises(SystemExit):
+        cli.handle_invoices_list(
+            invoice_type=None,
+            limit=None,
+            unsent=True,
+            month=None,
+            raw_filter=None,
+            verbose=False,
+            debug=False,
+            pending=True,
+        )
+
+
+def test_handle_invoices_download_pending_saves_each_named_after_source_file(tmp_path, monkeypatch):
+    _setup_cli_config(tmp_path, monkeypatch)
+
+    with respx.mock:
+        respx.post("https://api.scanye.pl/binders/entrepreneur/fetch").mock(
+            return_value=httpx.Response(200, json=_inbox_response())
+        )
+        printout_route = respx.post("https://api.scanye.pl/printouts").mock(
+            return_value=httpx.Response(202, json="printout-id")
+        )
+        respx.get("https://api.scanye.pl/printouts/printout-id").mock(
+            return_value=httpx.Response(200, json={"status": "Finished"})
+        )
+        respx.get("https://api.scanye.pl/printouts/printout-id/data").mock(
+            return_value=httpx.Response(
+                200,
+                content=b"%PDF-1.4 fake",
+                headers={"content-type": "application/pdf", "content-disposition": 'attachment; filename="X.pdf"'},
+            )
+        )
+
+        cli.handle_invoices_download(
+            invoice_ids=[],
+            invoice_type=None,
+            month=None,
+            raw_filter=None,
+            limit=100,
+            output=str(tmp_path / "out"),
+            debug=False,
+            pending=True,
+        )
+
+    assert printout_route.call_count == 2  # one printout per pending invoice, not a batched ZIP
+    assert (tmp_path / "out" / "Invoice-ABC-0006.pdf").read_bytes() == b"%PDF-1.4 fake"
+    assert (tmp_path / "out" / "Receipt-1.pdf").exists()
+
+
+def test_handle_invoices_download_pending_rejects_ids(tmp_path, monkeypatch):
+    _setup_cli_config(tmp_path, monkeypatch)
+    with pytest.raises(SystemExit):
+        cli.handle_invoices_download(
+            invoice_ids=["x"],
+            invoice_type=None,
+            month=None,
+            raw_filter=None,
+            limit=100,
+            output=str(tmp_path),
+            debug=False,
+            pending=True,
+        )

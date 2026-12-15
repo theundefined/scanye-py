@@ -275,20 +275,27 @@ class ScanyeClient:
         except Exception as e:
             raise ScanyeRequestError(f"Failed to fetch invoice {invoice_id}: {e}") from e
 
-    def fetch_binders(self, month: str) -> List[Dict[str, Any]]:
+    def fetch_binders(self, month: Optional[str] = None) -> List[Dict[str, Any]]:
         """
         Fetches "binders" (grouped documents) for an accounting month via the same endpoint
         that powers the web app's /inbox page. Each binder wraps one or more "artifacts"
         (documents); an artifact whose dateAuthenticated is None is still pending review and
         won't show up via fetch_invoices() until confirm_invoice() is called on it. A binder
         can also wrap non-invoice documents (bank statements, etc.) — check artifactType.
+
+        With month=None no accounting-period filter is sent and the whole inbox is returned
+        (verified live). That matters for pending invoices: the accounting month is pre-filled
+        by OCR and can differ from the month the document arrived in (e.g. an e-mailed vendor
+        invoice received in November sitting under 2026-10).
         """
         url = "/binders/entrepreneur/fetch"
         extra_headers = {"x-page-path": "/inbox"}
         data = {
             "limit": 1000,
             "offset": 0,
-            "filters": [{"kind": "AccountingPeriod", "value": {"month": month, "kind": "MonthFilter"}}],
+            "filters": (
+                [{"kind": "AccountingPeriod", "value": {"month": month, "kind": "MonthFilter"}}] if month else []
+            ),
             "sorts": [{"subject": {"kind": "Name"}, "asc": True}],
         }
 
@@ -301,7 +308,7 @@ class ScanyeClient:
                 return items if isinstance(items, list) else []
             return result if isinstance(result, list) else []
         except Exception as e:
-            raise ScanyeRequestError(f"Failed to fetch binders for {month}: {e}") from e
+            raise ScanyeRequestError(f"Failed to fetch binders for {month or 'all months'}: {e}") from e
 
     def get_invoice_data(self, invoice_id: str) -> Dict[str, Any]:
         """

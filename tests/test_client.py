@@ -457,3 +457,14 @@ def test_get_ksef_xml_raises_on_error():
     client = ScanyeClient(token="t")
     with pytest.raises(ScanyeRequestError):
         client.get_ksef_xml("inv-1")
+
+
+@respx.mock
+def test_fetch_binders_without_month_sends_no_filter():
+    route = respx.post("https://api.scanye.pl/binders/entrepreneur/fetch").mock(
+        return_value=httpx.Response(200, json={"items": []})
+    )
+
+    ScanyeClient(token="test-token").fetch_binders()
+
+    assert json.loads(route.calls.last.request.content)["filters"] == []

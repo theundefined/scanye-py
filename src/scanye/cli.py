@@ -139,19 +139,45 @@ def _trim_to_full_days(invoices: List[Invoice], limit: int) -> List[Invoice]:
 
 
 def handle_invoices_list(
-    invoice_type: str,
+    invoice_type: Optional[str],
     limit: Optional[int],
     unsent: bool,
     month: Optional[List[str]],
     raw_filter: Optional[str],
     verbose: bool,
     debug: bool,
+    pending: bool = False,
 ) -> None:
     config = load_config()
     require_credentials(config)
 
-    is_sales = invoice_type == "sales"
+    if pending and (limit or unsent or raw_filter):
+        print("--pending can't be combined with --limit, --unsent or --filter.", file=sys.stderr)
+        sys.exit(1)
+
+    is_sales = (invoice_type or "sales") == "sales"
     client = build_client(config, debug)
+
+    if pending:
+        # Pending (not yet confirmed) invoices are invisible to /invoices/fetch, so they come
+        # from the inbox instead. Without --month the whole inbox is searched, since the
+        # OCR-assigned accounting month often doesn't match the month a document arrived in.
+        try:
+            entries, skipped = _collect_pending(client, month)
+            entries = _select_pending(client, entries, invoice_type)
+            if not entries:
+                print("No pending invoices found.")
+            else:
+                _print_pending_inbox(client, entries)
+            if skipped:
+                print(f"\n({skipped} non-invoice document(s) in the inbox were skipped.)")
+        except ScanyeError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+        finally:
+            persist_token(config, client)
+        return
+
     # Default to the current accounting month rather than a raw invoice count, so the
     # displayed set has a meaningful boundary instead of an arbitrary server-side cutoff.
     months = month or [datetime.now().strftime("%Y-%m")]
@@ -271,12 +297,14 @@ def handle_invoices_show(invoice_id: str, debug: bool) -> None:
         persist_token(config, client)
 
 
-def _pending_invoice_ids(binders: List[dict]) -> tuple:
+def _pending_entries(binders: List[dict]) -> tuple:
     """
-    Returns (pending_ids, skipped_non_invoice_count) from a fetch_binders() result: artifacts
-    that are invoices, not yet authenticated (confirmed), and not deleted.
+    Returns (entries, skipped_non_invoice_count) from a fetch_binders() result: artifacts
+    that are invoices, not yet authenticated (confirmed), and not deleted. Each entry is
+    {"id", "name", "received", "month"}, where name is the source file's name (the OCR-extracted
+    fields of a pending invoice are often garbage, so the file name is what identifies it).
     """
-    pending_ids: List[str] = []
+    entries: List[Dict[str, Any]] = []
     skipped_non_invoice = 0
     for binder in binders:
         if binder.get("dateDeleted"):
@@ -287,8 +315,68 @@ def _pending_invoice_ids(binders: List[dict]) -> tuple:
             if artifact.get("artifactType") != "Invoice":
                 skipped_non_invoice += 1
                 continue
-            pending_ids.append(artifact["id"])
-    return pending_ids, skipped_non_invoice
+            months = binder.get("accountingMonths") or []
+            entries.append(
+                {
+                    "id": artifact["id"],
+                    "name": binder.get("name") or artifact["id"],
+                    "received": (binder.get("dateCreated") or "")[:10],
+                    "month": months[0] if months else "",
+                }
+            )
+    return entries, skipped_non_invoice
+
+
+def _pending_invoice_ids(binders: List[dict]) -> tuple:
+    """Like _pending_entries(), but returns just (pending_ids, skipped_non_invoice_count)."""
+    entries, skipped = _pending_entries(binders)
+    return [e["id"] for e in entries], skipped
+
+
+def _collect_pending(client: ScanyeClient, months: Optional[List[str]]) -> tuple:
+    """
+    Pending invoices for the given accounting months, or for the whole inbox when months is
+    empty/None. Returns (entries sorted by arrival date, skipped_non_invoice_count).
+    """
+    binders: List[dict] = []
+    for month in months or [None]:  # type: ignore[list-item]
+        binders.extend(client.fetch_binders(month))
+    entries, skipped = _pending_entries(binders)
+    unique = {e["id"]: e for e in entries}
+    return sorted(unique.values(), key=lambda e: (e["received"], e["name"])), skipped
+
+
+def _select_pending(
+    client: ScanyeClient, entries: List[Dict[str, Any]], invoice_type: Optional[str]
+) -> List[Dict[str, Any]]:
+    """Keeps pending entries matching invoice_type ('sales'/'purchase'; None keeps all)."""
+    if invoice_type in (None, "all"):
+        return entries
+    selected = []
+    for entry in entries:
+        invoice = client.get_invoice(entry["id"])
+        if invoice is not None and invoice.is_sales == (invoice_type == "sales"):
+            selected.append(entry)
+    return selected
+
+
+def _print_pending_inbox(client: ScanyeClient, entries: List[Dict[str, Any]]) -> None:
+    header = (
+        f"{'ID':<38} | {'Received':<10} | {'Month':<7} | {'Type':<8} | {'Gross':<12} | "
+        f"{'Seller/Client (OCR)':<22} | File"
+    )
+    print(header)
+    print("-" * len(header))
+    for entry in entries:
+        inv = client.get_invoice(entry["id"])
+        direction = ("sales" if inv.is_sales else "purchase") if inv else "?"
+        currency = f" {inv.currency}" if inv and inv.currency else ""
+        gross = f"{(inv.gross_amount if inv else None) or 'N/A'}{currency}"
+        counterparty = ((inv.counterparty_name if inv else "") or "")[:22]
+        print(
+            f"{entry['id']:<38} | {entry['received']:<10} | {entry['month']:<7} | {direction:<8} | "
+            f"{gross:<12} | {counterparty:<22} | {entry['name']}"
+        )
 
 
 def _print_pending_invoices(client: ScanyeClient, pending_ids: List[str], invoice_type: str) -> None:
@@ -686,26 +774,64 @@ def handle_invoices_send_email(invoice_id: str, to: str, no_save_email: bool, de
         persist_token(config, client)
 
 
+def _safe_pending_filename(name: str, invoice_id: str, taken: Set[str]) -> str:
+    """Source file name of a pending invoice as a unique local .pdf file name."""
+    base = Path(name).name or invoice_id
+    if not base.lower().endswith(".pdf"):
+        base += ".pdf"
+    if base in taken:
+        base = f"{invoice_id[:8]}-{base}"
+    taken.add(base)
+    return base
+
+
+def _download_pending(client: ScanyeClient, entries: List[Dict[str, Any]], output_dir: Path) -> None:
+    # One printout per invoice (not one batched ZIP) so each file can be named after its
+    # source file -- the server names printouts after OCR-extracted fields, which are
+    # often garbage for pending invoices (e.g. "SOME_NAME.pdf").
+    output_dir.mkdir(parents=True, exist_ok=True)
+    taken: Set[str] = set()
+    for entry in entries:
+        content, _ = client.fetch_printout([entry["id"]])
+        path = output_dir / _safe_pending_filename(entry["name"], entry["id"], taken)
+        path.write_bytes(content)
+        print(f"Saved {path}")
+
+
 def handle_invoices_download(
     invoice_ids: List[str],
-    invoice_type: str,
+    invoice_type: Optional[str],
     month: Optional[List[str]],
     raw_filter: Optional[str],
     limit: int,
     output: str,
     debug: bool,
+    pending: bool = False,
 ) -> None:
     config = load_config()
     require_credentials(config)
 
-    if invoice_ids and (month or raw_filter):
-        print("Cannot combine specific invoice IDs with --month/--filter.", file=sys.stderr)
+    if invoice_ids and (month or raw_filter or pending):
+        print("Cannot combine specific invoice IDs with --month/--filter/--pending.", file=sys.stderr)
+        sys.exit(1)
+    if pending and raw_filter:
+        print("--pending can't be combined with --filter.", file=sys.stderr)
         sys.exit(1)
 
-    is_sales = invoice_type == "sales"
+    is_sales = (invoice_type or "sales") == "sales"
     client = build_client(config, debug)
 
     try:
+        if pending:
+            entries, _ = _collect_pending(client, month)
+            entries = _select_pending(client, entries, invoice_type)[:limit]
+            if not entries:
+                print("No pending invoices found to download.")
+                return
+            print(f"Downloading {len(entries)} pending invoice(s)...")
+            _download_pending(client, entries, Path(output))
+            return
+
         if not invoice_ids:
             filters = build_month_filters(month, raw_filter)
             invoices = client.fetch_invoices(
@@ -831,21 +957,34 @@ def invoices(ctx: click.Context) -> None:
 
 
 @invoices.command(name="list")
-@click.option("--type", "invoice_type", type=click.Choice(["sales", "purchase"]), default="sales", help="Invoice type")
+@click.option(
+    "--type",
+    "invoice_type",
+    type=click.Choice(["sales", "purchase"]),
+    default=None,
+    help="Invoice type (default: sales; with --pending: both)",
+)
 @click.option("--limit", type=int, default=None, help="Max invoices to show (default: no cap; whole month is shown)")
 @click.option("--unsent", is_flag=True, help="List only unsent to KSeF")
 @click.option("--month", multiple=True, help="Month(s) to fetch (YYYY-MM), e.g. 2026-05. Default: current month")
 @click.option("--filter", "raw_filter", help="Raw filter string for API")
 @click.option("-v", "--verbose", is_flag=True, help="Show more details (NIP, email)")
+@click.option(
+    "--pending",
+    is_flag=True,
+    help="List invoices still waiting for confirmation in the inbox (not visible otherwise). "
+    "With --month, only those accounting months; default: whole inbox",
+)
 @click.pass_obj
 def invoices_list(
     debug: bool,
-    invoice_type: str,
+    invoice_type: Optional[str],
     limit: Optional[int],
     unsent: bool,
     month: tuple,
     raw_filter: Optional[str],
     verbose: bool,
+    pending: bool,
 ) -> None:
     """List invoices"""
     handle_invoices_list(
@@ -856,6 +995,7 @@ def invoices_list(
         raw_filter=raw_filter,
         verbose=verbose,
         debug=debug,
+        pending=pending,
     )
 
 
@@ -925,20 +1065,33 @@ def invoices_send_email(debug: bool, invoice_id: str, to: str, no_save_email: bo
 
 @invoices.command(name="download")
 @click.argument("invoice_ids", nargs=-1)
-@click.option("--type", "invoice_type", type=click.Choice(["sales", "purchase"]), default="sales", help="Invoice type")
+@click.option(
+    "--type",
+    "invoice_type",
+    type=click.Choice(["sales", "purchase"]),
+    default=None,
+    help="Invoice type (default: sales; with --pending: both)",
+)
 @click.option("--month", multiple=True, help="Month(s) to fetch (YYYY-MM), e.g. 2026-07")
 @click.option("--filter", "raw_filter", help="Raw filter string for API")
 @click.option("--limit", type=int, default=100, help="Max invoices to download when using filters")
 @click.option("-o", "--output", default=".", help="Output directory (default: current directory)")
+@click.option(
+    "--pending",
+    is_flag=True,
+    help="Download invoices still waiting for confirmation in the inbox, one PDF each named after "
+    "its source file. With --month, only those accounting months; default: whole inbox",
+)
 @click.pass_obj
 def invoices_download(
     debug: bool,
     invoice_ids: tuple,
-    invoice_type: str,
+    invoice_type: Optional[str],
     month: tuple,
     raw_filter: Optional[str],
     limit: int,
     output: str,
+    pending: bool,
 ) -> None:
     """Download invoices as PDF"""
     handle_invoices_download(
@@ -949,6 +1102,7 @@ def invoices_download(
         limit=limit,
         output=output,
         debug=debug,
+        pending=pending,
     )
 
 
