@@ -18,7 +18,7 @@ import httpx
 
 from .client import ScanyeClient, iter_document_fields
 from .exceptions import ScanyeError, ScanyeRequestError
-from .models import Invoice
+from .models import Invoice, parse_sales_flag
 
 CONFIG_DIR = Path.home() / ".config" / "scanye"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -203,7 +203,7 @@ def handle_invoices_list(
         invoices.sort(key=_invoice_sort_key, reverse=True)
 
         if unsent:
-            invoices = [inv for inv in invoices if not inv.ksef_status or inv.ksef_status == "N/A"]
+            invoices = [inv for inv in invoices if not inv.ksef_status]
 
         if display_limit:
             invoices = _trim_to_full_days(invoices, display_limit)
@@ -735,6 +735,29 @@ def _fetch_all_invoices(client: ScanyeClient, is_sales: bool, filters: str, page
         offset += len(page)
 
 
+def _reasons_not_to_send(inv: Invoice, first_month: str, last_month: str) -> List[str]:
+    """
+    Why `send-ksef --all` must leave this invoice alone (empty: it may be sent). The API silently
+    ignores filter terms it doesn't recognize, so its selection isn't trusted for an operation
+    that can't be undone. Missing information also blocks sending.
+    """
+    reasons = []
+    is_sales = parse_sales_flag(inv.raw_data)
+    if is_sales is None:
+        reasons.append("no sales/purchase flag")
+    elif not is_sales:
+        reasons.append("not a sales invoice")
+    if not inv.date_authenticated:
+        reasons.append("not confirmed (no dateAuthenticated)")
+    if inv.raw_data.get("dateDeleted"):
+        reasons.append("deleted")
+    if not inv.accounting_month:
+        reasons.append("no accounting month")
+    elif not first_month <= inv.accounting_month <= last_month:
+        reasons.append(f"accounting month {inv.accounting_month} outside {first_month}..{last_month}")
+    return reasons
+
+
 def handle_invoices_send_ksef(invoice_ids: List[str], send_all: bool, debug: bool, dry_run: bool = False) -> None:
     config = load_config()
     require_credentials(config)
@@ -746,15 +769,26 @@ def handle_invoices_send_ksef(invoice_ids: List[str], send_all: bool, debug: boo
         if send_all:
             print("Searching for unsent sales invoices...")
             # Fetch invoices from last few months to be safe
+            now = datetime.now()
+            first_month, last_month = _months_back(now, 2), _months_back(now, 0)
             filters = [
                 "dateAuthenticated?isNotNull",
-                f"annotations.accountingMonth>={_months_back(datetime.now(), 2)}",
+                f"annotations.accountingMonth>={first_month}",
+                f"annotations.accountingMonth<={last_month}",
             ]
 
             invoices = _fetch_all_invoices(client, is_sales=True, filters=",".join(filters))
 
             # Filter for invoices that are not sent to KSeF
-            unsent = [inv for inv in invoices if not inv.ksef_status or inv.ksef_status == "N/A"]
+            unsent = []
+            for inv in invoices:
+                if inv.ksef_status:
+                    continue
+                reasons = _reasons_not_to_send(inv, first_month, last_month)
+                if reasons:
+                    print(f"Not sending {inv.id} {inv.invoice_no}: {', '.join(reasons)}", file=sys.stderr)
+                else:
+                    unsent.append(inv)
             to_send = [inv.id for inv in unsent]
 
             if not to_send and not invoice_ids:

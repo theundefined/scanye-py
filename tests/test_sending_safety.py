@@ -40,6 +40,17 @@ def _serve_invoices(api, items):
     return api.post(f"{API}/invoices/fetch").mock(side_effect=respond)
 
 
+def _sales(invoice_id, **extra):
+    """A confirmed, not yet sent sales invoice from the current accounting month."""
+    return {
+        "id": invoice_id,
+        "dateAuthenticated": "2026-01-01T00:00:00",
+        "data": {"accounting": {"sales": {"value": "true"}}},
+        "annotations": {"accountingMonth": datetime.now().strftime("%Y-%m")},
+        **extra,
+    }
+
+
 def _freeze(monkeypatch, year, month):
     class Frozen(datetime):
         @classmethod
@@ -63,7 +74,7 @@ def test_send_all_looks_two_months_back(api, monkeypatch, year, month, expected)
 
 
 def test_send_all_sends_every_page_and_no_duplicates(api):
-    _serve_invoices(api, [{"id": f"inv-{i}"} for i in range(1230)])
+    _serve_invoices(api, [_sales(f"inv-{i}") for i in range(1230)])
     send = api.post(KSEF_URL).mock(return_value=httpx.Response(200))
 
     result = CliRunner().invoke(cli.cli, ["invoices", "send-ksef", "inv-5", "--all"])
@@ -75,7 +86,7 @@ def test_send_all_sends_every_page_and_no_duplicates(api):
 
 
 def test_send_all_terminates_if_the_server_ignores_offset(api):
-    api.post(f"{API}/invoices/fetch").mock(return_value=httpx.Response(200, json=[{"id": "a"}, {"id": "b"}]))
+    api.post(f"{API}/invoices/fetch").mock(return_value=httpx.Response(200, json=[_sales("a"), _sales("b")]))
     send = api.post(KSEF_URL).mock(return_value=httpx.Response(200))
     CliRunner().invoke(cli.cli, ["invoices", "send-ksef", "--all"])
     assert json.loads(send.calls.last.request.content) == ["a", "b"]
@@ -88,12 +99,75 @@ def test_explicit_id_is_sent_even_if_all_finds_nothing(api):
     assert json.loads(send.calls.last.request.content) == ["inv-1"]
 
 
-def test_send_all_skips_invoice_already_sent_from_scanye(api):
-    sent = {"id": "sent", "issuedInvoice": {"sentToKsef": {"dateSend": "2026-07-31T19:15:57"}}}
-    _serve_invoices(api, [sent, {"id": "unsent"}])
+@pytest.mark.parametrize(
+    "trace",
+    [
+        {"issuedInvoice": {"sentToKsef": {"dateSend": "2026-07-31"}}},
+        {"issuedInvoice": {"sentToKsef": {"ksefReferenceNumber": "REF"}}},
+        {"sentToKsef": {"ksefReferenceNumber": "REF"}},
+        {"sentToKsef": {"dateSend": "2026-07-31"}},
+        {"ksef": {"referenceNumber": "REF"}},
+        {"ksef": {"dateSend": "2026-07-31"}},
+        {"sentToKsef": {"type": "N/A"}, "issuedInvoice": {"sentToKsef": {"dateSend": "2026-07-31"}}},
+        {"sentToKsef": {"type": "N/A", "ksefReferenceNumber": "REF"}},
+        {"ksef": {"status": "N/A", "referenceNumber": "REF"}},
+        {"dateSentToKsef": "2026-07-31"},
+    ],
+)
+def test_send_all_skips_invoice_with_any_trace_of_sending(api, trace):
+    _serve_invoices(api, [_sales("sent", **trace), _sales("unsent")])
     send = api.post(KSEF_URL).mock(return_value=httpx.Response(200))
     CliRunner().invoke(cli.cli, ["invoices", "send-ksef", "--all"])
     assert json.loads(send.calls.last.request.content) == ["unsent"]
+
+
+@pytest.mark.parametrize("place", [{}, {"sentToKsef": {"type": "N/A"}}, {"ksef": {"status": "N/A"}}, {"ksef": None}])
+def test_send_all_sends_invoice_without_any_trace(api, place):
+    _serve_invoices(api, [_sales("inv-1", **place)])
+    send = api.post(KSEF_URL).mock(return_value=httpx.Response(200))
+    CliRunner().invoke(cli.cli, ["invoices", "send-ksef", "--all"])
+    assert json.loads(send.calls.last.request.content) == ["inv-1"]
+
+
+@pytest.mark.parametrize(
+    ("extra", "reason"),
+    [
+        ({"data": {"accounting": {"sales": {"value": "false"}}}}, "not a sales invoice"),
+        ({"data": {"accounting": {"sales": "false"}}}, "not a sales invoice"),
+        ({"data": {"accounting": {}}}, "no sales/purchase flag"),
+        ({"data": {}}, "no sales/purchase flag"),
+        ({"dateAuthenticated": None}, "not confirmed"),
+        ({"dateDeleted": "2026-08-02T00:00:00"}, "deleted"),
+        ({"annotations": {}}, "no accounting month"),
+        ({"annotations": {"accountingMonth": "2026-09"}}, "2026-09 outside 2026-10..2026-12"),
+        ({"annotations": {"accountingMonth": "2027-01"}}, "2027-01 outside 2026-10..2026-12"),
+    ],
+)
+def test_send_all_checks_invoices_itself(api, monkeypatch, extra, reason):
+    # The API ignores filters it doesn't recognize, so it may return anything.
+    _freeze(monkeypatch, 2026, 12)
+    good = {"annotations": {"accountingMonth": "2026-10"}}
+    _serve_invoices(api, [_sales("bad", **{**good, **extra}), _sales("good", **good)])
+    send = api.post(KSEF_URL).mock(return_value=httpx.Response(200))
+
+    result = CliRunner().invoke(cli.cli, ["invoices", "send-ksef", "--all"])
+
+    assert json.loads(send.calls.last.request.content) == ["good"]
+    assert "Not sending bad" in result.output
+    assert reason in result.output
+
+
+def test_send_all_asks_only_for_months_up_to_the_current_one(api, monkeypatch):
+    _freeze(monkeypatch, 2026, 2)
+    fetch = _serve_invoices(api, [])
+    CliRunner().invoke(cli.cli, ["invoices", "send-ksef", "--all"])
+    assert "annotations.accountingMonth<=2026-02" in json.loads(fetch.calls.last.request.content)["filter"]
+
+
+@pytest.mark.parametrize("wrap", [lambda flag: flag, lambda flag: {"value": flag}])
+@pytest.mark.parametrize(("flag", "expected"), [(True, True), ("true", True), (False, False), ("false", False)])
+def test_sales_flag_formats(wrap, flag, expected):
+    assert Invoice.from_dict({"data": {"accounting": {"sales": wrap(flag)}}}).is_sales is expected
 
 
 def test_issued_invoice_ksef_reference_is_used():
@@ -107,7 +181,7 @@ def test_live_sending_status_wins_over_issue_date():
 
 
 def test_dry_run_sends_nothing(api):
-    _serve_invoices(api, [{"id": "inv-1"}])
+    _serve_invoices(api, [_sales("inv-1")])
     send = api.post(KSEF_URL).mock(return_value=httpx.Response(200))
     result = CliRunner().invoke(cli.cli, ["invoices", "send-ksef", "--all", "--dry-run"])
     assert result.exit_code == 0
