@@ -62,6 +62,17 @@ class Invoice:
             if ksef_reference and not ksef_status:
                 ksef_status = "SENT"
 
+        # An invoice issued in Scanye carries the same information under issuedInvoice. Missing it
+        # would make a sent invoice look unsent (and get sent again by `send-ksef --all`).
+        issued_data = data.get("issuedInvoice")
+        issued_ksef = issued_data.get("sentToKsef") if isinstance(issued_data, dict) else None
+        if isinstance(issued_ksef, dict):
+            ksef_reference = ksef_reference or issued_ksef.get("ksefReferenceNumber")
+            if not ksef_status:
+                ksef_status = issued_ksef.get("type")
+            if not ksef_status and (ksef_reference or issued_ksef.get("dateSend")):
+                ksef_status = "SENT"
+
         invoice_no = get_val(inner_data, "invoiceNo") or ""
 
         is_sales = (

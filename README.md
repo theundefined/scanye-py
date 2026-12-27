@@ -51,6 +51,16 @@ Download a single invoice by ID:
 scanye invoices download <invoice-id> -o ./invoices
 ```
 
+Send sales invoices to KSeF. `--all` finds unsent ones from the current and the two previous accounting months; check them with `--dry-run` first, because sending can't be undone:
+
+```bash
+scanye invoices send-ksef --all --dry-run
+scanye invoices send-ksef --all
+scanye invoices send-ksef <invoice-id>
+```
+
+If the connection breaks after an invoice was sent to KSeF or e-mailed, the command says that the result is unknown. Check the invoice (`scanye invoices show <invoice-id>`) before trying again. The library raises `ScanyeUncertainResultError` in that case.
+
 E-mail an invoice to its buyer:
 ```bash
 scanye invoices send-email <invoice-id> --to buyer@example.com
