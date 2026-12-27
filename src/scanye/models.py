@@ -2,6 +2,23 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 
+def parse_sales_flag(data: Dict[str, Any]) -> Optional[bool]:
+    """
+    Whether a raw invoice payload is a sales invoice; None if it doesn't say. The flag comes
+    either bare or wrapped as {"value": ...}, and either as a boolean or as "true"/"false".
+    """
+    inner_data = data.get("data")
+    accounting = inner_data.get("accounting") if isinstance(inner_data, dict) else None
+    flag = accounting.get("sales") if isinstance(accounting, dict) else None
+    if isinstance(flag, dict):
+        flag = flag.get("value")
+    if isinstance(flag, bool):
+        return flag
+    if isinstance(flag, str):
+        return {"true": True, "false": False}.get(flag.strip().lower())
+    return None
+
+
 @dataclass
 class Invoice:
     id: str
@@ -40,35 +57,38 @@ class Invoice:
                 return val_obj
             return None
 
-        # KSeF Status logic
-        ksef_info = data.get("sentToKsef")
-        ksef_status = None
-        ksef_reference = None
+        # KSeF status logic. Depending on how the invoice was sent, the information is in one of
+        # these places (issuedInvoice: issued in Scanye; ksef: e.g. ongoing sending).
+        issued_data = data.get("issuedInvoice")
+        ksef_places = [
+            place
+            for place in (
+                data.get("sentToKsef"),
+                data.get("ksef"),
+                issued_data.get("sentToKsef") if isinstance(issued_data, dict) else None,
+            )
+            if isinstance(place, dict)
+        ]
 
-        if isinstance(ksef_info, dict):
-            ksef_status = ksef_info.get("type")
-            ksef_reference = ksef_info.get("ksefReferenceNumber")
+        def first_ksef(*keys: str) -> Any:
+            for place in ksef_places:
+                for key in keys:
+                    if place.get(key) and place[key] != "N/A":
+                        return place[key]
+            return None
 
-        # Check additional status fields (e.g. for ongoing sending)
-        ksef_data = data.get("ksef", {})
-        if isinstance(ksef_data, dict):
-            if not ksef_status:
-                ksef_status = ksef_data.get("sendingStatus") or ksef_data.get("status")
-            if not ksef_reference:
-                ksef_reference = ksef_data.get("referenceNumber")
-
-        if not ksef_reference:
-            ksef_reference = get_val(inner_data, "ksefNo")
-            if ksef_reference and not ksef_status:
-                ksef_status = "SENT"
+        ksef_status = first_ksef("type", "sendingStatus", "status")
+        ksef_reference = first_ksef("ksefReferenceNumber", "referenceNumber") or get_val(inner_data, "ksefNo")
+        if ksef_reference == "N/A":
+            ksef_reference = None
+        # Any trace of sending counts, even without a status: otherwise a sent invoice would look
+        # unsent (and `send-ksef --all` would send it again).
+        if not ksef_status and (ksef_reference or first_ksef("dateSend") or data.get("dateSentToKsef")):
+            ksef_status = "SENT"
 
         invoice_no = get_val(inner_data, "invoiceNo") or ""
 
-        is_sales = (
-            inner_data.get("accounting", {}).get("sales", {}).get("value") == "true"
-            if isinstance(inner_data.get("accounting", {}).get("sales"), dict)
-            else inner_data.get("accounting", {}).get("sales", False)
-        )
+        is_sales = parse_sales_flag(data) is True
 
         # "payer" is the buyer and "payee" is the seller; on a sales invoice the buyer is the
         # counterparty, on a purchase invoice the seller (payee) is.

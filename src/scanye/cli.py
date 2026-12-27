@@ -14,10 +14,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import click
+import httpx
 
 from .client import ScanyeClient, iter_document_fields
 from .exceptions import ScanyeError, ScanyeRequestError
-from .models import Invoice
+from .models import Invoice, parse_sales_flag
 
 CONFIG_DIR = Path.home() / ".config" / "scanye"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -186,9 +187,11 @@ def handle_invoices_list(
     display_limit = limit or (10 if unsent else None)
 
     try:
-        if display_limit:
-            fetch_limit = display_limit * 5 if unsent else display_limit + 20
+        if display_limit and not unsent:
+            fetch_limit = display_limit + 20
         else:
+            # "unsent" is filtered client-side below, so older unsent invoices would be missed
+            # if only the newest ones were fetched.
             fetch_limit = 1000
 
         invoices = client.fetch_invoices(
@@ -200,7 +203,7 @@ def handle_invoices_list(
         invoices.sort(key=_invoice_sort_key, reverse=True)
 
         if unsent:
-            invoices = [inv for inv in invoices if not inv.ksef_status or inv.ksef_status == "N/A"]
+            invoices = [inv for inv in invoices if not inv.ksef_status]
 
         if display_limit:
             invoices = _trim_to_full_days(invoices, display_limit)
@@ -527,6 +530,8 @@ def _edit_invoice_fields(data: Dict[str, Any], is_sales: bool, overrides: Dict[T
         if answer.lower() == "q":
             return
 
+        if not answer and shown is None:
+            continue  # nothing recognized and nothing entered
         effective = answer if answer else str(shown)
         if group is not None and key is not None:
             context.setdefault(group, {})[key] = effective
@@ -711,7 +716,49 @@ def handle_invoices_mark_unpaid(invoice_ids: List[str], debug: bool) -> None:
         persist_token(config, client)
 
 
-def handle_invoices_send_ksef(invoice_ids: List[str], send_all: bool, debug: bool) -> None:
+def _months_back(now: datetime, count: int) -> str:
+    """Accounting month (YYYY-MM) `count` months before `now`."""
+    year, month = divmod(now.year * 12 + now.month - 1 - count, 12)
+    return f"{year}-{month + 1:02d}"
+
+
+def _fetch_all_invoices(client: ScanyeClient, is_sales: bool, filters: str, page_size: int = 1000) -> List[Invoice]:
+    """Fetches every page; stops at the first one that brings nothing new."""
+    found: Dict[str, Invoice] = {}
+    offset = 0
+    while True:
+        page = client.fetch_invoices(is_sales=is_sales, limit=page_size, offset=offset, filters=filters)
+        new = {inv.id: inv for inv in page if inv.id not in found}
+        if not new:
+            return list(found.values())
+        found.update(new)
+        offset += len(page)
+
+
+def _reasons_not_to_send(inv: Invoice, first_month: str, last_month: str) -> List[str]:
+    """
+    Why `send-ksef --all` must leave this invoice alone (empty: it may be sent). The API silently
+    ignores filter terms it doesn't recognize, so its selection isn't trusted for an operation
+    that can't be undone. Missing information also blocks sending.
+    """
+    reasons = []
+    is_sales = parse_sales_flag(inv.raw_data)
+    if is_sales is None:
+        reasons.append("no sales/purchase flag")
+    elif not is_sales:
+        reasons.append("not a sales invoice")
+    if not inv.date_authenticated:
+        reasons.append("not confirmed (no dateAuthenticated)")
+    if inv.raw_data.get("dateDeleted"):
+        reasons.append("deleted")
+    if not inv.accounting_month:
+        reasons.append("no accounting month")
+    elif not first_month <= inv.accounting_month <= last_month:
+        reasons.append(f"accounting month {inv.accounting_month} outside {first_month}..{last_month}")
+    return reasons
+
+
+def handle_invoices_send_ksef(invoice_ids: List[str], send_all: bool, debug: bool, dry_run: bool = False) -> None:
     config = load_config()
     require_credentials(config)
 
@@ -723,31 +770,49 @@ def handle_invoices_send_ksef(invoice_ids: List[str], send_all: bool, debug: boo
             print("Searching for unsent sales invoices...")
             # Fetch invoices from last few months to be safe
             now = datetime.now()
-            start_month = f"{now.year if now.month > 1 else now.year - 1}-{max(1, (now.month - 2) % 12 or 12):02d}"
+            first_month, last_month = _months_back(now, 2), _months_back(now, 0)
             filters = [
                 "dateAuthenticated?isNotNull",
-                f"annotations.accountingMonth>={start_month}",
+                f"annotations.accountingMonth>={first_month}",
+                f"annotations.accountingMonth<={last_month}",
             ]
 
-            invoices = client.fetch_invoices(
-                is_sales=True,
-                limit=100,
-                filters=",".join(filters),
-            )
+            invoices = _fetch_all_invoices(client, is_sales=True, filters=",".join(filters))
 
             # Filter for invoices that are not sent to KSeF
-            to_send = [inv.id for inv in invoices if not inv.ksef_status or inv.ksef_status == "N/A"]
+            unsent = []
+            for inv in invoices:
+                if inv.ksef_status:
+                    continue
+                reasons = _reasons_not_to_send(inv, first_month, last_month)
+                if reasons:
+                    print(f"Not sending {inv.id} {inv.invoice_no}: {', '.join(reasons)}", file=sys.stderr)
+                else:
+                    unsent.append(inv)
+            to_send = [inv.id for inv in unsent]
 
-            if not to_send:
+            if not to_send and not invoice_ids:
                 print("No unsent invoices found.")
                 return
 
             print(f"Found {len(to_send)} unsent invoices.")
+            for inv in unsent:
+                gross = f"{inv.gross_amount or 'N/A'} {inv.currency or ''}".rstrip()
+                print(
+                    f"  {inv.id}  {inv.invoice_no}  {inv.issue_date or 'N/A'}  {gross}  {inv.counterparty_name or ''}"
+                )
             invoice_ids.extend(to_send)
 
         if not invoice_ids:
             print("No invoice IDs provided and --all not specified.", file=sys.stderr)
             sys.exit(1)
+
+        # An ID given explicitly may also have been found by --all; don't send it twice.
+        invoice_ids = list(dict.fromkeys(invoice_ids))
+
+        if dry_run:
+            print(f"Dry run: {len(invoice_ids)} invoices would be sent to KSeF: {', '.join(invoice_ids)}")
+            return
 
         print(f"Sending {len(invoice_ids)} invoices to KSeF...")
         client.send_to_ksef(invoice_ids)
@@ -798,6 +863,11 @@ def _download_pending(client: ScanyeClient, entries: List[Dict[str, Any]], outpu
         print(f"Saved {path}")
 
 
+def _warn_if_truncated(count: int, limit: int) -> None:
+    if count >= limit:
+        print(f"Warning: reached --limit {limit}, there may be more invoices.", file=sys.stderr)
+
+
 def handle_invoices_download(
     invoice_ids: List[str],
     invoice_type: Optional[str],
@@ -824,7 +894,10 @@ def handle_invoices_download(
     try:
         if pending:
             entries, _ = _collect_pending(client, month)
-            entries = _select_pending(client, entries, invoice_type)[:limit]
+            entries = _select_pending(client, entries, invoice_type)
+            if len(entries) > limit:
+                _warn_if_truncated(len(entries), limit)
+            entries = entries[:limit]
             if not entries:
                 print("No pending invoices found to download.")
                 return
@@ -840,6 +913,7 @@ def handle_invoices_download(
                 filters=",".join(filters),
             )
             invoice_ids = [inv.id for inv in invoices]
+            _warn_if_truncated(len(invoices), limit)
 
         if not invoice_ids:
             print("No invoices found to download.")
@@ -895,6 +969,7 @@ def handle_invoices_download_ksef(
                 filters=",".join(filters),
             )
             invoice_ids = [inv.id for inv in invoices]
+            _warn_if_truncated(len(invoices), limit)
 
         if not invoice_ids:
             print("No invoices found to download.", file=sys.stderr)
@@ -916,7 +991,9 @@ def handle_invoices_download_ksef(
                 xml = client.get_ksef_xml(invoice_id)
             except ScanyeRequestError as e:
                 # Scanned/uploaded invoices have no KSeF document; don't abort a batch over them.
-                if len(invoice_ids) == 1:
+                cause = e.__cause__
+                no_document = isinstance(cause, httpx.HTTPStatusError) and cause.response.status_code == 404
+                if len(invoice_ids) == 1 or not no_document:
                     raise
                 print(f"Skipping {invoice_id}: {e}", file=sys.stderr)
                 continue
@@ -1047,10 +1124,11 @@ def invoices_mark_unpaid(debug: bool, invoice_ids: tuple) -> None:
 @invoices.command(name="send-ksef")
 @click.argument("invoice_ids", nargs=-1)
 @click.option("--all", "send_all", is_flag=True, help="Automatically send all unsent sales invoices")
+@click.option("--dry-run", is_flag=True, help="Show what would be sent without sending anything")
 @click.pass_obj
-def invoices_send_ksef(debug: bool, invoice_ids: tuple, send_all: bool) -> None:
+def invoices_send_ksef(debug: bool, invoice_ids: tuple, send_all: bool, dry_run: bool) -> None:
     """Send invoices to KSeF"""
-    handle_invoices_send_ksef(list(invoice_ids), send_all, debug)
+    handle_invoices_send_ksef(list(invoice_ids), send_all, debug, dry_run)
 
 
 @invoices.command(name="send-email")

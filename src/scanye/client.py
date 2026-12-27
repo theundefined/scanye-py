@@ -5,10 +5,36 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
-from .exceptions import ScanyeAuthError, ScanyeError, ScanyeRequestError
+from .exceptions import ScanyeAuthError, ScanyeError, ScanyeRequestError, ScanyeUncertainResultError
 from .models import Invoice
 
 logger = logging.getLogger(__name__)
+
+
+_SECRET_KEYS = {"password", "apikey", "token"}
+
+
+def _redact(value: Any) -> Any:
+    """Copy of a JSON value with credentials masked, for debug logs."""
+    if isinstance(value, dict):
+        return {k: "***" if str(k).lower() in _SECRET_KEYS and v else _redact(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact(v) for v in value]
+    return value
+
+
+def _send_error(action: str, error: Exception) -> ScanyeRequestError:
+    """
+    Error for a failed request that must not be blindly repeated. Unless the connection was never
+    made or the API itself refused the request, the invoice may have been sent anyway.
+    """
+    not_sent = isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
+    refused = isinstance(error, httpx.HTTPStatusError) and error.response.status_code < 500
+    if not_sent or refused:
+        return ScanyeRequestError(f"Failed: {action}: {error}")
+    return ScanyeUncertainResultError(
+        f"Result unknown: {action} may have succeeded, check the invoice before trying again: {error!r}"
+    )
 
 
 def _parse_filename(content_disposition: str) -> Optional[str]:
@@ -98,12 +124,14 @@ class ScanyeClient:
         if self.debug:
             logging.basicConfig(level=logging.DEBUG)
             logger.setLevel(logging.DEBUG)
+            # Logs raw response headers, including session cookies.
+            logging.getLogger("httpcore").setLevel(logging.WARNING)
 
     def _log_request(self, method: str, url: str, **kwargs: Any) -> None:
         if self.debug:
             logger.debug(f"DEBUG: Request: {method} {url}")
             if "json" in kwargs:
-                logger.debug(f"DEBUG: Request Body: {kwargs['json']}")
+                logger.debug(f"DEBUG: Request Body: {_redact(kwargs['json'])}")
             if "headers" in kwargs:
                 # Filter out sensitive authorization header for cleaner but safe logs
                 safe_headers = {k: v for k, v in kwargs["headers"].items() if k.lower() != "authorization"}
@@ -114,7 +142,11 @@ class ScanyeClient:
             logger.debug(f"DEBUG: Response Status: {response.status_code}")
             content_type = response.headers.get("content-type", "")
             if "json" in content_type:
-                logger.debug(f"DEBUG: Response Body: {response.json()}")
+                try:
+                    logger.debug(f"DEBUG: Response Body: {_redact(response.json())}")
+                except ValueError:
+                    # Logging must not turn a completed request into a failed one.
+                    logger.debug(f"DEBUG: Response Body: <invalid JSON, {len(response.content)} bytes>")
             elif "text" in content_type:
                 logger.debug(f"DEBUG: Response Text: {response.text}")
             else:
@@ -379,9 +411,12 @@ class ScanyeClient:
         if invoice is None:
             raise ScanyeRequestError(f"Invoice {invoice_id} not found")
 
-        data = _prune_empty(self.get_invoice_data(invoice_id))
+        # Override paths refer to the unpruned data, so they have to be applied before pruning
+        # removes keys and shifts list indexes.
+        data = self.get_invoice_data(invoice_id)
         if field_overrides:
             _apply_field_overrides(data, field_overrides)
+        data = _prune_empty(data)
         annotations = invoice.raw_data.get("annotations") or {}
         linked_artifacts = invoice.raw_data.get("linkedArtifacts") or []
 
@@ -452,7 +487,7 @@ class ScanyeClient:
             response.raise_for_status()
             return True
         except Exception as e:
-            raise ScanyeRequestError(f"Failed to send invoices to KSeF: {e}") from e
+            raise _send_error("sending invoices to KSeF", e) from e
 
     def send_to_buyer(self, invoice_id: str, recipient: str, save_email: bool = True) -> bool:
         """
@@ -472,7 +507,7 @@ class ScanyeClient:
             response.raise_for_status()
             return True
         except Exception as e:
-            raise ScanyeRequestError(f"Failed to send invoice to buyer: {e}") from e
+            raise _send_error("sending the invoice to the buyer", e) from e
 
     def create_printout(self, invoice_ids: List[str]) -> str:
         """
