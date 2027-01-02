@@ -939,3 +939,29 @@ def test_handle_invoices_download_pending_rejects_ids(tmp_path, monkeypatch):
             debug=False,
             pending=True,
         )
+
+
+@pytest.mark.parametrize("command", ["list", "download", "download-ksef"])
+@pytest.mark.parametrize(
+    "args, months",
+    [
+        (["--filter", "a.b=1"], []),
+        (["--filter", "a.b=1", "--month", "2026-03"], ["2026-03", "2026-03"]),
+        (["--filter", "a.b=1", "--month", "2026-03", "--month", "2026-01"], ["2026-01", "2026-03"]),
+    ],
+)
+def test_month_and_filter_are_both_applied(tmp_path, monkeypatch, command, args, months):
+    _ksef_cli_config(tmp_path, monkeypatch)
+    with respx.mock:
+        respx.get("https://api.scanye.pl/auth/info").mock(
+            return_value=httpx.Response(200, json={"clientId": "test-client-id"})
+        )
+        route = respx.post("https://api.scanye.pl/invoices/fetch").mock(return_value=httpx.Response(200, json=[]))
+
+        result = CliRunner().invoke(cli.cli, ["invoices", command, *args])
+
+    assert result.exit_code == 0, result.output
+    expected = "data.accounting.sales=true,dateAuthenticated?isNotNull,a.b=1"
+    if months:
+        expected += f",annotations.accountingMonth>={months[0]},annotations.accountingMonth<={months[1]}"
+    assert json.loads(route.calls.last.request.content)["filter"] == expected

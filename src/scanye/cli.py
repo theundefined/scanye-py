@@ -93,20 +93,23 @@ def build_month_filters(months: Optional[List[str]], raw_filter: Optional[str]) 
 
     if raw_filter:
         filters.append(raw_filter)
-    else:
-        now = datetime.now()
         if not months:
-            # Default to a broad range for current year to show everything relevant
-            start_month = f"{now.year}-01"
-            end_month = f"{now.year + 1}-01"
-            filters.append(f"annotations.accountingMonth>={start_month}")
-            filters.append(f"annotations.accountingMonth<={end_month}")
-        else:
-            # Use specific range for requested months
-            # For simplicity, if multiple months are provided, we just use the range from min to max
-            sorted_months = sorted(months)
-            filters.append(f"annotations.accountingMonth>={sorted_months[0]}")
-            filters.append(f"annotations.accountingMonth<={sorted_months[-1]}")
+            # A raw filter alone is not narrowed to any period.
+            return filters
+
+    if not months:
+        # Default to a broad range for current year to show everything relevant
+        now = datetime.now()
+        start_month = f"{now.year}-01"
+        end_month = f"{now.year + 1}-01"
+        filters.append(f"annotations.accountingMonth>={start_month}")
+        filters.append(f"annotations.accountingMonth<={end_month}")
+    else:
+        # Use specific range for requested months
+        # For simplicity, if multiple months are provided, we just use the range from min to max
+        sorted_months = sorted(months)
+        filters.append(f"annotations.accountingMonth>={sorted_months[0]}")
+        filters.append(f"annotations.accountingMonth<={sorted_months[-1]}")
 
     return filters
 
@@ -181,7 +184,8 @@ def handle_invoices_list(
 
     # Default to the current accounting month rather than a raw invoice count, so the
     # displayed set has a meaningful boundary instead of an arbitrary server-side cutoff.
-    months = month or [datetime.now().strftime("%Y-%m")]
+    # A raw --filter alone is left as it is, without a month.
+    months = month if month or raw_filter else [datetime.now().strftime("%Y-%m")]
     filters = build_month_filters(months, raw_filter)
 
     display_limit = limit or (10 if unsent else None)
@@ -1044,7 +1048,7 @@ def invoices(ctx: click.Context) -> None:
 @click.option("--limit", type=int, default=None, help="Max invoices to show (default: no cap; whole month is shown)")
 @click.option("--unsent", is_flag=True, help="List only unsent to KSeF")
 @click.option("--month", multiple=True, help="Month(s) to fetch (YYYY-MM), e.g. 2026-05. Default: current month")
-@click.option("--filter", "raw_filter", help="Raw filter string for API")
+@click.option("--filter", "raw_filter", help="Raw filter string for API, added to --month if given")
 @click.option("-v", "--verbose", is_flag=True, help="Show more details (NIP, email)")
 @click.option(
     "--pending",
@@ -1151,7 +1155,7 @@ def invoices_send_email(debug: bool, invoice_id: str, to: str, no_save_email: bo
     help="Invoice type (default: sales; with --pending: both)",
 )
 @click.option("--month", multiple=True, help="Month(s) to fetch (YYYY-MM), e.g. 2026-07")
-@click.option("--filter", "raw_filter", help="Raw filter string for API")
+@click.option("--filter", "raw_filter", help="Raw filter string for API, added to --month if given")
 @click.option("--limit", type=int, default=100, help="Max invoices to download when using filters")
 @click.option("-o", "--output", default=".", help="Output directory (default: current directory)")
 @click.option(
@@ -1188,7 +1192,7 @@ def invoices_download(
 @click.argument("invoice_ids", nargs=-1)
 @click.option("--type", "invoice_type", type=click.Choice(["sales", "purchase"]), default="sales", help="Invoice type")
 @click.option("--month", multiple=True, help="Month(s) to fetch (YYYY-MM), e.g. 2026-07")
-@click.option("--filter", "raw_filter", help="Raw filter string for API")
+@click.option("--filter", "raw_filter", help="Raw filter string for API, added to --month if given")
 @click.option("--limit", type=int, default=100, help="Max invoices to download when using filters")
 @click.option("-o", "--output", default=None, help="Output directory for <id>.xml files (default: stdout, one invoice)")
 @click.pass_obj
