@@ -46,6 +46,8 @@ scanye invoices download --type sales --month 2026-07 -o ./invoices/2026-07/sale
 scanye invoices download --type purchase --month 2026-07 -o ./invoices/2026-07/purchase
 ```
 
+`--filter` passes a raw API filter to `list`, `download` and `download-ksef`. Used together with `--month`, both apply; used alone, it is not limited to any month.
+
 Download a single invoice by ID:
 ```bash
 scanye invoices download <invoice-id> -o ./invoices
